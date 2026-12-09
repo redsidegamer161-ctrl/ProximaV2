@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import io
 import os
+import random
 import urllib.request
 
 import aiohttp
@@ -11,9 +12,15 @@ from PIL import Image, ImageDraw, ImageFont
 import db
 
 DEFAULT_BG_FILE = "proxima_default.jpg"
+BANNERS_DIR = "banners"
+BANNER_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024   # 8 MB upload cap for /decorate_transactions
 MAX_FA_DESCRIPTION_LEN = 250         # Keeps /free_agents embed under Discord's 6,000-char cap
 LOAN_DURATION_HOURS = 6
+
+# In-memory shuffle queue so random banners never repeat back-to-back
+_banner_queue: list[str] = []
+_last_banner: str | None = None
 
 
 def check_and_download_font() -> None:
@@ -25,6 +32,37 @@ def check_and_download_font() -> None:
             print("System: Font downloaded successfully!")
         except Exception as e:
             print(f"System: Could not download font. Text will be small. Error: {e}")
+
+
+def _pick_random_banner() -> str | None:
+    """Picks the next banner from banners/ using a shuffle queue to avoid back-to-back repeats."""
+    global _banner_queue, _last_banner
+    if not os.path.isdir(BANNERS_DIR):
+        return None
+
+    available = [
+        os.path.join(BANNERS_DIR, f)
+        for f in os.listdir(BANNERS_DIR)
+        if f.lower().endswith(BANNER_EXTS) and os.path.isfile(os.path.join(BANNERS_DIR, f))
+    ]
+    if not available:
+        _banner_queue.clear()
+        return None
+
+    # Keep only still-existing files in the queue
+    available_set = set(available)
+    _banner_queue = [p for p in _banner_queue if p in available_set]
+
+    if not _banner_queue:
+        _banner_queue = list(available)
+        random.shuffle(_banner_queue)
+        # Prevent immediate repeat across reshuffle boundary when 2+ banners exist
+        if len(_banner_queue) > 1 and _banner_queue[-1] == _last_banner:
+            _banner_queue[0], _banner_queue[-1] = _banner_queue[-1], _banner_queue[0]
+
+    chosen = _banner_queue.pop()
+    _last_banner = chosen
+    return chosen
 
 
 # --- ROLE & PERMISSION HELPERS ---
@@ -273,13 +311,23 @@ class PaginatorView(discord.ui.View):
         await interaction.response.edit_message(embed=self.embeds[self.current_page], view=self)
 
 
-# --- CARD GENERATOR (WITH AUTOMATIC LIGHT/DARK CONTRAST FIX) ---
+# --- CARD GENERATOR (THEMED BANNERS + SMOOTH GRADIENT + TEAM-COLORED PFP RING) ---
 
-def _apply_bg_overlay(bg_img: Image.Image, width: int, height: int) -> Image.Image:
+def _apply_bg_overlay(
+    bg_img: Image.Image,
+    width: int,
+    height: int,
+    fade_start_y: int = 210,
+    max_alpha: int = 160,
+) -> Image.Image:
+    """Resizes background and applies a smooth vertical dark fade from y=210 to bottom."""
     img = bg_img.convert("RGB").resize((width, height))
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw_overlay = ImageDraw.Draw(overlay)
-    draw_overlay.rectangle([(0, 240), (width, height)], fill=(0, 0, 0, 170))
+    grad_strip = Image.new("RGBA", (1, height), (0, 0, 0, 0))
+    span = max(1, height - fade_start_y)
+    for y in range(fade_start_y, height):
+        alpha = int(max_alpha * ((y - fade_start_y) / span))
+        grad_strip.putpixel((0, y), (0, 0, 0, alpha))
+    overlay = grad_strip.resize((width, height))
     img.paste(overlay, (0, 0), mask=overlay)
     return img
 
@@ -309,9 +357,11 @@ async def generate_transaction_card_bytes(
     W, H = 800, 400
     img = None
     fg_color = "white"
-    border_color = "white"
+    team_rgb = team_color.to_rgb()
+    # Team-colored PFP ring on image/banner backgrounds (white fallback if black/default)
+    border_color = team_rgb if team_rgb != (0, 0, 0) else "white"
 
-    # 1. Stored DB Image Bytes (never expires)
+    # Priority 1a: Team's custom uploaded DB background (BYTEA)
     if custom_bg_data:
         try:
             bg_img = Image.open(io.BytesIO(custom_bg_data))
@@ -319,7 +369,7 @@ async def generate_transaction_card_bytes(
         except Exception:
             img = None
 
-    # 2. Custom URL
+    # Priority 1b: Team's custom URL background
     if img is None and custom_bg_url:
         try:
             timeout = aiohttp.ClientTimeout(total=10)
@@ -332,7 +382,17 @@ async def generate_transaction_card_bytes(
         except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
             img = None
 
-    # 3. Local default file
+    # Priority 2: Random themed banner from local banners/ folder (shuffle queue)
+    if img is None:
+        banner_path = _pick_random_banner()
+        if banner_path:
+            try:
+                bg_img = Image.open(banner_path)
+                img = _apply_bg_overlay(bg_img, W, H)
+            except Exception:
+                img = None
+
+    # Optional fallback: Legacy local default file if banners/ is empty
     if img is None and os.path.exists(DEFAULT_BG_FILE):
         try:
             bg_img = Image.open(DEFAULT_BG_FILE)
@@ -340,31 +400,27 @@ async def generate_transaction_card_bytes(
         except Exception:
             img = None
 
-    # 4. Solid team color fallback (with automatic luminance contrast for white/light roles)
+    # Priority 3: Solid team-color fallback (with automatic luminance contrast for white/light roles)
     if img is None:
-        bg_color = team_color.to_rgb()
-        if bg_color == (0, 0, 0):
-            bg_color = (44, 47, 51)
+        bg_color = team_rgb if team_rgb != (0, 0, 0) else (44, 47, 51)
         img = Image.new("RGB", (W, H), color=bg_color)
 
         if _is_light_color(bg_color):
-            # Dark charcoal text & avatar border + subtle light-slate bottom strip for readability
             fg_color = "#111827"
             border_color = "#111827"
-            strip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            draw_strip = ImageDraw.Draw(strip)
-            draw_strip.rectangle([(0, 250), (W, H)], fill=(17, 24, 39, 28))
-            img.paste(strip, (0, 0), mask=strip)
+            grad_strip = Image.new("RGBA", (1, H), (0, 0, 0, 0))
+            for y in range(210, H):
+                alpha = int(32 * ((y - 210) / (H - 210)))
+                grad_strip.putpixel((0, y), (17, 24, 39, alpha))
+            overlay = grad_strip.resize((W, H))
+            img.paste(overlay, (0, 0), mask=overlay)
         else:
-            # Dark/saturated background: subtle dark bottom strip so white text pops cleanly
-            strip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            draw_strip = ImageDraw.Draw(strip)
-            draw_strip.rectangle([(0, 250), (W, H)], fill=(0, 0, 0, 75))
-            img.paste(strip, (0, 0), mask=strip)
+            border_color = "white"
+            img = _apply_bg_overlay(img, W, H, fade_start_y=210, max_alpha=85)
 
     draw = ImageDraw.Draw(img)
 
-    # 5. Avatar
+    # Avatar with 4 px circular ring
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -379,7 +435,7 @@ async def generate_transaction_card_bytes(
     except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
         pass
 
-    # 6. Text
+    # Text
     try:
         font_large = ImageFont.truetype("font.ttf", 60)
         font_small = ImageFont.truetype("font.ttf", 40)

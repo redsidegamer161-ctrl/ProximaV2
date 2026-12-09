@@ -108,7 +108,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 
 # --- STARTUP ---
-print("System: Loading Proxima V19 (Modular Revamp + Loans & Demand Economy)...")
+print("System: Loading Proxima V19.1 (Themed Banners + Smooth Gradient)...")
 if TOKEN:
     try:
         keep_alive()

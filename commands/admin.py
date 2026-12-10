@@ -13,16 +13,22 @@ class ResetView(discord.ui.View):
 
     @discord.ui.button(label="⚠️ CONFIRM FULL WIPE", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await db.reset_server_data(self.guild_id)
-        await interaction.response.edit_message(
-            content=(
-                "✅ **Full Server Reset Complete.**\n"
-                "All configuration, registered teams, free agents, demand/loan counters, "
-                "and pending/active loans for this server have been wiped. Run `/setup_global` to start fresh."
-            ),
-            view=None,
-            embed=None,
-        )
+        if not utils.is_staff(interaction):
+            return await interaction.response.send_message("❌ Admin Only.", ephemeral=True)
+        await interaction.response.defer()
+        try:
+            await db.reset_server_data(self.guild_id)
+            await interaction.edit_original_response(
+                content=(
+                    "✅ **Full Server Reset Complete.**\n"
+                    "All configuration, registered teams, free agents, demand/loan counters, "
+                    "and pending/active loans for this server have been wiped. Run `/setup_global` to start fresh."
+                ),
+                view=None,
+                embed=None,
+            )
+        except Exception as e:
+            await interaction.followup.send(f"❌ Reset failed: {e}", ephemeral=True)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -49,6 +55,7 @@ def register_admin_commands(client: discord.Client) -> None:
     ):
         if not utils.is_staff(interaction):
             return await interaction.response.send_message("❌ Admin Only", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
 
         current_config = await db.get_global_config(interaction.guild.id)
         window_state = current_config[5] if current_config and len(current_config) > 5 else 1
@@ -66,7 +73,7 @@ def register_admin_commands(client: discord.Client) -> None:
             player_loan_limit,
         )
         roster_label = str(roster_limit) if roster_limit > 0 else "Unlimited"
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ **Global Config Saved!**\n"
             f"• **Roster Limit:** {roster_label}\n"
             f"• **Demand Limit:** {demand_limit}\n"
@@ -80,20 +87,22 @@ def register_admin_commands(client: discord.Client) -> None:
     async def add_team(interaction: discord.Interaction, team_role: discord.Role, logo: str):
         if not utils.is_staff(interaction):
             return await interaction.response.send_message("❌ Admin Only", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
 
         existing = await db.get_team_data(team_role.id)
         trans_img = existing[2] if existing and len(existing) > 2 else None
         trans_img_data = existing[3] if existing and len(existing) > 3 else None
 
         await db.upsert_team(team_role.id, interaction.guild.id, logo, trans_img, trans_img_data)
-        await interaction.response.send_message(f"✅ **{team_role.name}** registered!", ephemeral=True)
+        await interaction.followup.send(f"✅ **{team_role.name}** registered!", ephemeral=True)
 
     @tree.command(name="team_delete", description="Unregister a team")
     async def team_delete(interaction: discord.Interaction, team_role: discord.Role):
         if not utils.is_staff(interaction):
             return await interaction.response.send_message("❌ Admin Only", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
         await db.delete_team(team_role.id)
-        await interaction.response.send_message(f"🗑️ **{team_role.name}** removed.", ephemeral=True)
+        await interaction.followup.send(f"🗑️ **{team_role.name}** removed.", ephemeral=True)
 
     @tree.command(name="window", description="Open or close the transfer window (Loans always remain open)")
     @app_commands.choices(
@@ -105,9 +114,11 @@ def register_admin_commands(client: discord.Client) -> None:
     async def window(interaction: discord.Interaction, status: int):
         if not utils.is_staff(interaction):
             return await interaction.response.send_message("❌ Admin Only", ephemeral=True)
+        await interaction.response.defer()
+
         conf = await db.get_global_config(interaction.guild.id)
         if not conf:
-            return await interaction.response.send_message("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
+            return await interaction.followup.send("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
 
         await db.set_window_open(interaction.guild.id, status)
         if status == 1:
@@ -115,11 +126,14 @@ def register_admin_commands(client: discord.Client) -> None:
         else:
             msg = "❌ **Transfer Window CLOSED!** Signings, releases, demands, and transfers are paused. *(Note: `/loan` remains available.)*"
 
-        await interaction.response.send_message(msg)
+        await interaction.followup.send(msg)
         if conf[3]:
             chan = interaction.guild.get_channel(conf[3])
             if chan and chan.id != interaction.channel_id:
-                await chan.send(msg)
+                try:
+                    await chan.send(msg)
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    print(f"⚠️ Could not announce window update in contract channel {conf[3]}: {e}")
 
     @tree.command(name="team_list", description="List registered teams (1 team per page)")
     async def team_list(interaction: discord.Interaction):
@@ -205,7 +219,7 @@ def register_admin_commands(client: discord.Client) -> None:
 
     @tree.command(name="leave_other_servers", description="[OWNER ONLY] Makes the bot leave all other servers.")
     async def leave_other_servers(interaction: discord.Interaction):
-        owner_id = int(os.environ.get("OWNER_ID", "0"))
+        owner_id = int(os.environ.get("OWNER_ID", "0") or 0)
         if owner_id == 0 or interaction.user.id != owner_id:
             await interaction.response.send_message("❌ **Access Denied:** You are not the bot owner.", ephemeral=True)
             return

@@ -25,15 +25,17 @@ def register_player_commands(client: discord.Client) -> None:
         ],
     )
     async def looking_for_team(interaction: discord.Interaction, region: str, position: str, description: str):
-        if await utils.find_user_team(interaction.user):
-            return await interaction.response.send_message(
-                "🚫 You are already on a team! Use `/demand` to leave your team first.",
-                ephemeral=True,
-            )
-
         if len(description) > utils.MAX_FA_DESCRIPTION_LEN:
             return await interaction.response.send_message(
                 f"❌ Description is too long ({len(description)} chars). Keep it under {utils.MAX_FA_DESCRIPTION_LEN} characters.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+
+        if await utils.find_user_team(interaction.user):
+            return await interaction.followup.send(
+                "🚫 You are already on a team! Use `/demand` to leave your team first.",
                 ephemeral=True,
             )
 
@@ -47,7 +49,7 @@ def register_player_commands(client: discord.Client) -> None:
         )
         config = await db.get_global_config(interaction.guild.id)
         await utils.assign_free_agent_role(interaction.guild, interaction.user, config)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Listed as **Free Agent** ({region} - {position})!",
             ephemeral=True,
         )
@@ -73,22 +75,24 @@ def register_player_commands(client: discord.Client) -> None:
 
     @tree.command(name="demand", description="Leave your current team (Uses Demand Limit)")
     async def demand(interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+
         if not await utils.is_window_open(interaction.guild.id):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ **Window Closed.** You cannot demand a release while the transfer window is closed.",
                 ephemeral=True,
             )
 
         g_conf = await db.get_global_config(interaction.guild.id)
         if utils.is_team_manager(interaction.user, g_conf):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "🚫 **Team Managers cannot use `/demand`.** Transfer ownership to a teammate with `/tm_transfer` first.",
                 ephemeral=True,
             )
 
         team_info = await utils.find_user_team(interaction.user)
         if not team_info:
-            return await interaction.response.send_message("❌ Not in a team.", ephemeral=True)
+            return await interaction.followup.send("❌ Not in a team.", ephemeral=True)
         team_role, logo, _, _ = team_info
 
         demand_limit = utils.get_demand_limit(g_conf)
@@ -96,7 +100,7 @@ def register_player_commands(client: discord.Client) -> None:
         _, demands_used, _ = await db.get_player_stats(interaction.guild.id, interaction.user.id)
 
         if demands_used >= demand_limit:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"🚫 **Demand Limit Reached!** ({demands_used}/{demand_limit})\nYou cannot leave your team.",
                 ephemeral=True,
             )
@@ -104,7 +108,15 @@ def register_player_commands(client: discord.Client) -> None:
         perm_members = await utils.get_permanent_members(interaction.guild.id, team_role)
         new_count = max(0, len(perm_members) - (1 if interaction.user in perm_members else 0))
 
-        await interaction.user.remove_roles(team_role)
+        # Remove role BEFORE charging demand in DB so role-hierarchy errors never burn a demand
+        try:
+            await interaction.user.remove_roles(team_role)
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                f"❌ **Role Hierarchy Error:** I cannot remove **{team_role.name}**. Ask an Admin to move Proxima's role above it.",
+                ephemeral=True,
+            )
+
         await utils.strip_team_staff_roles(interaction.guild, interaction.user, g_conf)
         new_demands = await db.increment_demand(interaction.guild.id, interaction.user.id)
         demands_left = max(0, demand_limit - new_demands)
@@ -134,16 +146,18 @@ def register_player_commands(client: discord.Client) -> None:
                 await utils.send_dm(mgr, content=f"📢 {interaction.user.name} has left your team.")
 
         await utils.check_and_alert_low_demands(interaction.user, new_demands, demand_limit)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"👋 Left **{team_role.name}**.\nDemands remaining: **{demands_left}/{demand_limit}**",
             ephemeral=True,
         )
 
     @tree.command(name="team_view", description="View a specific team's roster")
     async def team_view(interaction: discord.Interaction, team: discord.Role):
+        await interaction.response.defer(ephemeral=True)
+
         data = await db.get_team_data(team.id)
         if not data:
-            return await interaction.response.send_message("❌ Not a registered team.", ephemeral=True)
+            return await interaction.followup.send("❌ Not a registered team.", ephemeral=True)
         g_conf = await db.get_global_config(interaction.guild.id)
         mgr_id = g_conf[1] if g_conf else 0
         asst_id = g_conf[2] if g_conf else 0
@@ -161,7 +175,7 @@ def register_player_commands(client: discord.Client) -> None:
             embed.set_thumbnail(url=logo)
         embed.description = player_str
         embed.set_footer(text=f"Total: {len(permanent_members)}")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @tree.command(name="test_card", description="TEST: Generates a sample signing card")
     async def test_card(interaction: discord.Interaction):

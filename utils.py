@@ -313,6 +313,25 @@ class PaginatorView(discord.ui.View):
 
 # --- CARD GENERATOR (THEMED BANNERS + SMOOTH GRADIENT + TEAM-COLORED PFP RING) ---
 
+_http_session: aiohttp.ClientSession | None = None
+
+
+async def _get_http_session() -> aiohttp.ClientSession:
+    """Lazily creates and reuses a single aiohttp session to reduce TLS overhead and RAM spikes."""
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+    return _http_session
+
+
+async def close_http_session() -> None:
+    """Closes the shared aiohttp session cleanly on bot shutdown."""
+    global _http_session
+    if _http_session is not None and not _http_session.closed:
+        await _http_session.close()
+    _http_session = None
+
+
 def _apply_bg_overlay(
     bg_img: Image.Image,
     width: int,
@@ -346,57 +365,51 @@ def _is_light_color(rgb: tuple[int, int, int]) -> bool:
     return luminance > 165
 
 
-async def generate_transaction_card_bytes(
-    player: discord.Member,
-    team_name: str,
-    team_color: discord.Color,
-    title_text: str = "OFFICIAL SIGNING",
-    custom_bg_url: str | None = None,
-    custom_bg_data: bytes | None = None,
+def _render_card_sync(
+    player_name: str,
+    team_rgb: tuple[int, int, int],
+    title_text: str,
+    custom_bg_data: bytes | None,
+    fetched_bg_bytes: bytes | None,
+    banner_path: str | None,
+    avatar_bytes: bytes | None,
 ) -> bytes:
+    """Runs synchronous Pillow image compositing off the Discord event loop."""
     W, H = 800, 400
     img = None
     fg_color = "white"
-    team_rgb = team_color.to_rgb()
     # Team-colored PFP ring on image/banner backgrounds (white fallback if black/default)
     border_color = team_rgb if team_rgb != (0, 0, 0) else "white"
 
     # Priority 1a: Team's custom uploaded DB background (BYTEA)
     if custom_bg_data:
         try:
-            bg_img = Image.open(io.BytesIO(custom_bg_data))
-            img = _apply_bg_overlay(bg_img, W, H)
+            with Image.open(io.BytesIO(custom_bg_data)) as bg_img:
+                img = _apply_bg_overlay(bg_img, W, H)
         except Exception:
             img = None
 
-    # Priority 1b: Team's custom URL background
-    if img is None and custom_bg_url:
+    # Priority 1b: Team's custom URL background (pre-fetched asynchronously)
+    if img is None and fetched_bg_bytes:
         try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(custom_bg_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        bg_img = Image.open(io.BytesIO(data))
-                        img = _apply_bg_overlay(bg_img, W, H)
-        except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
+            with Image.open(io.BytesIO(fetched_bg_bytes)) as bg_img:
+                img = _apply_bg_overlay(bg_img, W, H)
+        except Exception:
             img = None
 
     # Priority 2: Random themed banner from local banners/ folder (shuffle queue)
-    if img is None:
-        banner_path = _pick_random_banner()
-        if banner_path:
-            try:
-                bg_img = Image.open(banner_path)
+    if img is None and banner_path:
+        try:
+            with Image.open(banner_path) as bg_img:
                 img = _apply_bg_overlay(bg_img, W, H)
-            except Exception:
-                img = None
+        except Exception:
+            img = None
 
     # Optional fallback: Legacy local default file if banners/ is empty
     if img is None and os.path.exists(DEFAULT_BG_FILE):
         try:
-            bg_img = Image.open(DEFAULT_BG_FILE)
-            img = _apply_bg_overlay(bg_img, W, H)
+            with Image.open(DEFAULT_BG_FILE) as bg_img:
+                img = _apply_bg_overlay(bg_img, W, H)
         except Exception:
             img = None
 
@@ -421,19 +434,16 @@ async def generate_transaction_card_bytes(
     draw = ImageDraw.Draw(img)
 
     # Avatar with 4 px circular ring
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(player.display_avatar.url) as resp:
-                if resp.status == 200:
-                    data = await resp.read()
-                    avatar = Image.open(io.BytesIO(data)).convert("RGBA").resize((200, 200))
-                    mask = Image.new("L", (200, 200), 0)
-                    ImageDraw.Draw(mask).ellipse((0, 0, 200, 200), fill=255)
-                    img.paste(avatar, (300, 50), mask=mask)
-                    draw.ellipse((300, 50, 500, 250), outline=border_color, width=4)
-    except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
-        pass
+    if avatar_bytes:
+        try:
+            with Image.open(io.BytesIO(avatar_bytes)) as av_raw:
+                avatar = av_raw.convert("RGBA").resize((200, 200))
+            mask = Image.new("L", (200, 200), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, 200, 200), fill=255)
+            img.paste(avatar, (300, 50), mask=mask)
+            draw.ellipse((300, 50, 500, 250), outline=border_color, width=4)
+        except Exception:
+            pass
 
     # Text
     try:
@@ -444,11 +454,55 @@ async def generate_transaction_card_bytes(
         font_small = ImageFont.load_default()
 
     draw.text((W / 2, 290), title_text, fill=fg_color, font=font_small, anchor="mm")
-    draw.text((W / 2, 350), player.name.upper(), fill=fg_color, font=font_large, anchor="mm")
+    draw.text((W / 2, 350), player_name.upper(), fill=fg_color, font=font_large, anchor="mm")
 
     buffer = io.BytesIO()
     img.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+async def generate_transaction_card_bytes(
+    player: discord.Member,
+    team_name: str,
+    team_color: discord.Color,
+    title_text: str = "OFFICIAL SIGNING",
+    custom_bg_url: str | None = None,
+    custom_bg_data: bytes | None = None,
+) -> bytes:
+    session = await _get_http_session()
+
+    fetched_bg_bytes: bytes | None = None
+    if not custom_bg_data and custom_bg_url:
+        try:
+            async with session.get(custom_bg_url) as resp:
+                if resp.status == 200:
+                    fetched_bg_bytes = await resp.read()
+        except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
+            fetched_bg_bytes = None
+
+    banner_path: str | None = None
+    if not custom_bg_data and not fetched_bg_bytes:
+        banner_path = _pick_random_banner()
+
+    avatar_bytes: bytes | None = None
+    try:
+        avatar_url = player.display_avatar.with_size(256).url
+        async with session.get(avatar_url) as resp:
+            if resp.status == 200:
+                avatar_bytes = await resp.read()
+    except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
+        avatar_bytes = None
+
+    return await asyncio.to_thread(
+        _render_card_sync,
+        player.name,
+        team_color.to_rgb(),
+        title_text,
+        custom_bg_data,
+        fetched_bg_bytes,
+        banner_path,
+        avatar_bytes,
+    )
 
 
 async def generate_transaction_card(

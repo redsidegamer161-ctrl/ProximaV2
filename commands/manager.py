@@ -65,9 +65,11 @@ async def handle_transfer_button(client: discord.Client, interaction: discord.In
     except ValueError:
         return await interaction.response.send_message("❌ Invalid transfer reference.", ephemeral=True)
 
+    await interaction.response.defer(ephemeral=True)
+
     record = await db.get_pending_transfer(transfer_id)
     if not record:
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             "⚠️ This transfer offer has already been processed or expired.",
             ephemeral=True,
         )
@@ -75,7 +77,7 @@ async def handle_transfer_button(client: discord.Client, interaction: discord.In
     _, guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo, created_at = record
 
     if interaction.user.id != player_id:
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             "❌ Only the targeted player can respond to this transfer offer.",
             ephemeral=True,
         )
@@ -83,32 +85,35 @@ async def handle_transfer_button(client: discord.Client, interaction: discord.In
     if created_at and (datetime.datetime.now(datetime.timezone.utc) - created_at).total_seconds() > 86400:
         await db.delete_pending_transfer(transfer_id)
         disabled_view = build_transfer_view(transfer_id, disabled=True)
-        await interaction.response.edit_message(content="⌛ **Transfer Offer Expired (24h).**", view=disabled_view)
-        return
+        try:
+            await interaction.message.edit(content="⌛ **Transfer Offer Expired (24h).**", view=disabled_view)
+        except Exception:
+            pass
+        return await interaction.followup.send("⌛ This transfer offer has expired (24h).", ephemeral=True)
 
     guild = client.get_guild(guild_id)
     if not guild:
         await db.delete_pending_transfer(transfer_id)
-        return await interaction.response.send_message("❌ Server is no longer available.", ephemeral=True)
+        return await interaction.followup.send("❌ Server is no longer available.", ephemeral=True)
 
     to_manager = guild.get_member(to_manager_id) or client.get_user(to_manager_id)
 
     if action == "transfer_decline":
-        await interaction.response.defer()
         claimed = await db.claim_pending_transfer(transfer_id)
         if not claimed:
             return await interaction.followup.send("⚠️ This transfer offer was already processed.", ephemeral=True)
         if to_manager:
             await utils.send_dm(to_manager, f"❌ Transfer offer for **{interaction.user.name}** was DECLINED.")
         disabled_view = build_transfer_view(transfer_id, disabled=True)
-        await interaction.message.edit(content="❌ **Transfer Declined.**", view=disabled_view)
+        try:
+            await interaction.message.edit(content="❌ **Transfer Declined.**", view=disabled_view)
+        except Exception:
+            pass
         return
 
     # action == "transfer_accept"
     if not await utils.is_window_open(guild.id):
-        return await interaction.response.send_message("❌ **Transfer Window is CLOSED.**", ephemeral=True)
-
-    await interaction.response.defer()
+        return await interaction.followup.send("❌ **Transfer Window is CLOSED.**", ephemeral=True)
 
     try:
         member = guild.get_member(player_id)
@@ -265,9 +270,11 @@ async def handle_loan_button(client: discord.Client, interaction: discord.Intera
     except ValueError:
         return await interaction.response.send_message("❌ Invalid loan reference.", ephemeral=True)
 
+    await interaction.response.defer(ephemeral=True)
+
     record = await db.get_pending_loan(loan_id)
     if not record:
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             "⚠️ This loan request has already been processed or expired.",
             ephemeral=True,
         )
@@ -275,7 +282,7 @@ async def handle_loan_button(client: discord.Client, interaction: discord.Intera
     _, guild_id, player_id, to_team_id, to_manager_id, logo, created_at = record
 
     if interaction.user.id != player_id:
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             "❌ Only the targeted player can accept or decline this loan offer.",
             ephemeral=True,
         )
@@ -283,29 +290,33 @@ async def handle_loan_button(client: discord.Client, interaction: discord.Intera
     if created_at and (datetime.datetime.now(datetime.timezone.utc) - created_at).total_seconds() > 86400:
         await db.delete_pending_loan(loan_id)
         disabled_view = build_loan_view(loan_id, disabled=True)
-        await interaction.response.edit_message(content="⌛ **Loan Offer Expired (24h).**", view=disabled_view)
-        return
+        try:
+            await interaction.message.edit(content="⌛ **Loan Offer Expired (24h).**", view=disabled_view)
+        except Exception:
+            pass
+        return await interaction.followup.send("⌛ This loan offer has expired (24h).", ephemeral=True)
 
     guild = client.get_guild(guild_id)
     if not guild:
         await db.delete_pending_loan(loan_id)
-        return await interaction.response.send_message("❌ Server is no longer available.", ephemeral=True)
+        return await interaction.followup.send("❌ Server is no longer available.", ephemeral=True)
 
     to_manager = guild.get_member(to_manager_id) or client.get_user(to_manager_id)
 
     if action == "loan_decline":
-        await interaction.response.defer()
         claimed = await db.claim_pending_loan(loan_id)
         if not claimed:
             return await interaction.followup.send("⚠️ This loan request was already processed.", ephemeral=True)
         if to_manager:
             await utils.send_dm(to_manager, f"❌ **{interaction.user.name}** DECLINED your loan offer.")
         disabled_view = build_loan_view(loan_id, disabled=True)
-        await interaction.message.edit(content=f"❌ **Loan Declined** by {interaction.user.mention}.", view=disabled_view)
+        try:
+            await interaction.message.edit(content=f"❌ **Loan Declined** by {interaction.user.mention}.", view=disabled_view)
+        except Exception:
+            pass
         return
 
     # action == "loan_accept" (allowed even when transfer window is CLOSED)
-    await interaction.response.defer()
 
     try:
         member = guild.get_member(player_id)
@@ -603,39 +614,41 @@ def register_manager_commands(client: discord.Client) -> None:
 
     @tree.command(name="transfer", description="Send a direct transfer offer to a player on another team")
     async def transfer(interaction: discord.Interaction, player: discord.Member):
+        await interaction.response.defer(ephemeral=True)
+
         if not await utils.is_window_open(interaction.guild.id):
-            return await interaction.response.send_message("❌ **Window CLOSED.**", ephemeral=True)
+            return await interaction.followup.send("❌ **Window CLOSED.**", ephemeral=True)
 
         g_config = await db.get_global_config(interaction.guild.id)
         if not g_config:
-            return await interaction.response.send_message("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
+            return await interaction.followup.send("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
         if not utils.is_manager_or_asst(interaction.user, g_config):
-            return await interaction.response.send_message("❌ Not Authorized. Managers or Assistant Managers only.", ephemeral=True)
+            return await interaction.followup.send("❌ Not Authorized. Managers or Assistant Managers only.", ephemeral=True)
 
         if utils.is_team_manager(player, g_config):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "🚫 Team Managers cannot be transferred. They must transfer ownership with `/tm_transfer` first.",
                 ephemeral=True,
             )
 
         my_team_info = await utils.find_user_team(interaction.user)
         if not my_team_info:
-            return await interaction.response.send_message("❌ You don't belong to a registered team.", ephemeral=True)
+            return await interaction.followup.send("❌ You don't belong to a registered team.", ephemeral=True)
         my_team_role, my_logo, _, _ = my_team_info
 
         target_team_info = await utils.find_user_team(player)
         if not target_team_info:
-            return await interaction.response.send_message("⚠️ Player is not permanently on another team. Use `/sign` instead.", ephemeral=True)
+            return await interaction.followup.send("⚠️ Player is not permanently on another team. Use `/sign` instead.", ephemeral=True)
         target_team_role = target_team_info[0]
 
         if my_team_role.id == target_team_role.id:
-            return await interaction.response.send_message("⚠️ Already on your team!", ephemeral=True)
+            return await interaction.followup.send("⚠️ Already on your team!", ephemeral=True)
 
         # Check player's demand limit upfront
         demand_limit = utils.get_demand_limit(g_config)
         _, demands_used, _ = await db.get_player_stats(interaction.guild.id, player.id)
         if demands_used >= demand_limit:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"🚫 **{player.name}** has already switched too many teams ({demands_used}/{demand_limit} demands used).",
                 ephemeral=True,
             )
@@ -644,7 +657,7 @@ def register_manager_commands(client: discord.Client) -> None:
         roster_limit = utils.get_roster_limit(g_config)
         my_perm_members = await utils.get_permanent_members(interaction.guild.id, my_team_role)
         if roster_limit > 0 and len(my_perm_members) >= roster_limit:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"❌ Your roster is full ({len(my_perm_members)}/{roster_limit})!",
                 ephemeral=True,
             )
@@ -667,37 +680,39 @@ def register_manager_commands(client: discord.Client) -> None:
         )
 
         if await utils.send_dm(player, embed=dm_embed, view=view):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ **Transfer Offer Sent!** Waiting for {player.mention} to respond in DMs.",
                 ephemeral=True,
             )
         else:
             await db.delete_pending_transfer(transfer_id)
-            await interaction.response.send_message(f"❌ Could not DM {player.mention} (their DMs may be closed).", ephemeral=True)
+            await interaction.followup.send(f"❌ Could not DM {player.mention} (their DMs may be closed).", ephemeral=True)
 
     @tree.command(name="loan", description="Request a 6-hour temporary loan for any player (Works even when window is closed)")
     async def loan(interaction: discord.Interaction, player: discord.Member):
+        await interaction.response.defer(ephemeral=True)
+
         g_config = await db.get_global_config(interaction.guild.id)
         if not g_config:
-            return await interaction.response.send_message("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
+            return await interaction.followup.send("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
         if not g_config[3]:
-            return await interaction.response.send_message("❌ Contract channel not configured in `/setup_global`.", ephemeral=True)
+            return await interaction.followup.send("❌ Contract channel not configured in `/setup_global`.", ephemeral=True)
         if not utils.is_manager_or_asst(interaction.user, g_config):
-            return await interaction.response.send_message("❌ Not Authorized. Managers or Assistant Managers only.", ephemeral=True)
+            return await interaction.followup.send("❌ Not Authorized. Managers or Assistant Managers only.", ephemeral=True)
 
         my_team_info = await utils.find_user_team(interaction.user)
         if not my_team_info:
-            return await interaction.response.send_message("❌ You don't belong to a registered team.", ephemeral=True)
+            return await interaction.followup.send("❌ You don't belong to a registered team.", ephemeral=True)
         my_team_role, my_logo, _, _ = my_team_info
 
         # Block loaning someone already permanently on your team or already actively loaned to your team
         target_perm_team = await utils.find_user_team(player)
         if target_perm_team and target_perm_team[0].id == my_team_role.id:
-            return await interaction.response.send_message("⚠️ That player is already permanently on your team.", ephemeral=True)
+            return await interaction.followup.send("⚠️ That player is already permanently on your team.", ephemeral=True)
 
         active_roles = await db.get_active_loan_role_ids_for_user(interaction.guild.id, player.id)
         if my_team_role.id in active_roles:
-            return await interaction.response.send_message("⚠️ That player is already on an active loan with your team.", ephemeral=True)
+            return await interaction.followup.send("⚠️ That player is already on an active loan with your team.", ephemeral=True)
 
         # Check cumulative team & player loan limits
         team_loan_limit = utils.get_team_loan_limit(g_config)
@@ -706,12 +721,12 @@ def register_manager_commands(client: discord.Client) -> None:
         _, _, player_loans_used = await db.get_player_stats(interaction.guild.id, player.id)
 
         if team_loan_limit > 0 and team_loans_used >= team_loan_limit:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"🚫 **{my_team_role.name}** has reached its team loan limit ({team_loans_used}/{team_loan_limit}).",
                 ephemeral=True,
             )
         if player_loan_limit > 0 and player_loans_used >= player_loan_limit:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"🚫 **{player.name}** has reached their player loan limit ({player_loans_used}/{player_loan_limit}).",
                 ephemeral=True,
             )
@@ -746,13 +761,16 @@ def register_manager_commands(client: discord.Client) -> None:
             view=view,
         )
         if sent:
-            await interaction.response.send_message(
-                f"✅ **Loan Request Posted** in the contract channel! Waiting for {player.mention} to approve.",
+            await interaction.followup.send(
+                f"✅ **Loan Request Posted** in <#{g_config[3]}>! Waiting for {player.mention} to approve.",
                 ephemeral=True,
             )
         else:
             await db.delete_pending_loan(loan_id)
-            await interaction.response.send_message("❌ Could not post to the configured contract channel.", ephemeral=True)
+            await interaction.followup.send(
+                f"❌ Could not post to the configured contract channel (<#{g_config[3]}>). Check bot Send Messages permissions.",
+                ephemeral=True,
+            )
 
     @tree.command(name="decorate_transactions", description="Set custom contract background (Upload Image OR Link)")
     async def decorate_transactions(
@@ -760,27 +778,28 @@ def register_manager_commands(client: discord.Client) -> None:
         image_file: discord.Attachment = None,
         url: str = None,
     ):
+        await interaction.response.defer(ephemeral=True)
+
         g_config = await db.get_global_config(interaction.guild.id)
         if not g_config:
-            return await interaction.response.send_message("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
+            return await interaction.followup.send("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
         if not utils.is_manager_or_asst(interaction.user, g_config) and not utils.is_staff(interaction):
-            return await interaction.response.send_message("❌ Managers or Admins only.", ephemeral=True)
+            return await interaction.followup.send("❌ Managers or Admins only.", ephemeral=True)
 
         team_info = await utils.find_user_team(interaction.user)
         if not team_info:
-            return await interaction.response.send_message("❌ You aren't managing a team.", ephemeral=True)
+            return await interaction.followup.send("❌ You aren't managing a team.", ephemeral=True)
         team_role = team_info[0]
 
         if url and url.lower() in ["reset", "none", "remove"]:
             await db.set_team_transaction_image(team_role.id, None, None)
-            return await interaction.response.send_message(f"✅ **{team_role.name}** reverted to Proxima Default.")
+            return await interaction.followup.send(f"✅ **{team_role.name}** reverted to Proxima Default.", ephemeral=True)
 
         if image_file:
             if not image_file.content_type or not image_file.content_type.startswith("image/"):
-                return await interaction.response.send_message("❌ File must be an image.", ephemeral=True)
+                return await interaction.followup.send("❌ File must be an image.", ephemeral=True)
             if image_file.size > utils.MAX_UPLOAD_BYTES:
-                return await interaction.response.send_message("❌ Image must be 8 MB or smaller.", ephemeral=True)
-            await interaction.response.defer(ephemeral=True)
+                return await interaction.followup.send("❌ Image must be 8 MB or smaller.", ephemeral=True)
             try:
                 raw_bytes = await image_file.read()
                 stored_bytes = await asyncio.to_thread(utils.process_uploaded_bg, raw_bytes)
@@ -804,7 +823,7 @@ def register_manager_commands(client: discord.Client) -> None:
 
         elif url:
             if not url.startswith("http"):
-                return await interaction.response.send_message("❌ Invalid Link.", ephemeral=True)
+                return await interaction.followup.send("❌ Invalid Link.", ephemeral=True)
             await db.set_team_transaction_image(team_role.id, url, None)
             embed = discord.Embed(
                 title="Background Updated",
@@ -812,67 +831,92 @@ def register_manager_commands(client: discord.Client) -> None:
                 color=discord.Color.green(),
             )
             embed.set_image(url=url)
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"✅ **{team_role.name}** custom background set!",
                 embed=embed,
                 ephemeral=True,
             )
         else:
-            return await interaction.response.send_message("❌ Provide an **Image File** OR a **URL**.", ephemeral=True)
+            return await interaction.followup.send("❌ Provide an **Image File** OR a **URL**.", ephemeral=True)
 
     @tree.command(name="promote", description="Promote a player to Assistant Manager")
     async def promote(interaction: discord.Interaction, player: discord.Member):
+        await interaction.response.defer()
+
         g_config = await db.get_global_config(interaction.guild.id)
         if not g_config:
-            return await interaction.response.send_message("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
+            return await interaction.followup.send("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
         if not utils.is_team_manager(interaction.user, g_config) and not utils.is_staff(interaction):
-            return await interaction.response.send_message("❌ Head Managers only.", ephemeral=True)
+            return await interaction.followup.send("❌ Head Managers only.", ephemeral=True)
 
         team_info = await utils.find_user_team(interaction.user)
         if not team_info:
-            return await interaction.response.send_message("❌ You aren't managing a team.", ephemeral=True)
+            return await interaction.followup.send("❌ You aren't managing a team.", ephemeral=True)
         team_role = team_info[0]
 
         target_team = await utils.find_user_team(player)
         if not target_team or target_team[0].id != team_role.id:
-            return await interaction.response.send_message("❌ Player is not permanently on your team.", ephemeral=True)
+            return await interaction.followup.send("❌ Player is not permanently on your team.", ephemeral=True)
 
         asst_role = interaction.guild.get_role(g_config[2])
         if not asst_role:
-            return await interaction.response.send_message("❌ Assistant Role not configured.", ephemeral=True)
+            return await interaction.followup.send("❌ Assistant Role not configured.", ephemeral=True)
 
-        await player.add_roles(asst_role)
-        await interaction.response.send_message(f"✅ Promoted {player.mention} to **Assistant Manager** of {team_role.name}!")
+        try:
+            await player.add_roles(asst_role)
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                f"❌ **Role Hierarchy Error:** Move Proxima's role above **{asst_role.name}** in Server Settings → Roles.",
+                ephemeral=True,
+            )
+        await interaction.followup.send(f"✅ Promoted {player.mention} to **Assistant Manager** of {team_role.name}!")
 
     @tree.command(name="tm_transfer", description="Transfer Team Ownership to another player")
     async def tm_transfer(interaction: discord.Interaction, player: discord.Member):
+        await interaction.response.defer()
+
         g_config = await db.get_global_config(interaction.guild.id)
         if not g_config:
-            return await interaction.response.send_message("❌ Config not set.", ephemeral=True)
+            return await interaction.followup.send("❌ Config not set.", ephemeral=True)
 
         mgr_role = interaction.guild.get_role(g_config[1])
         if not mgr_role:
-            return await interaction.response.send_message("❌ Manager role missing from config.", ephemeral=True)
+            return await interaction.followup.send("❌ Manager role missing from config.", ephemeral=True)
 
         if mgr_role not in interaction.user.roles:
-            return await interaction.response.send_message("❌ You are not a Team Manager.", ephemeral=True)
+            return await interaction.followup.send("❌ You are not a Team Manager.", ephemeral=True)
 
         team_info = await utils.find_user_team(interaction.user)
         if not team_info:
-            return await interaction.response.send_message("❌ You don't have a team.", ephemeral=True)
+            return await interaction.followup.send("❌ You don't have a team.", ephemeral=True)
         team_role = team_info[0]
 
         target_team = await utils.find_user_team(player)
         if not target_team or target_team[0].id != team_role.id:
-            return await interaction.response.send_message("❌ That player is not permanently on your team.", ephemeral=True)
+            return await interaction.followup.send("❌ That player is not permanently on your team.", ephemeral=True)
+
+        try:
+            await player.add_roles(mgr_role)
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                f"❌ **Role Hierarchy Error:** Move Proxima's role above **{mgr_role.name}** in Server Settings → Roles.",
+                ephemeral=True,
+            )
 
         try:
             await interaction.user.remove_roles(mgr_role)
-            await player.add_roles(mgr_role)
-            await interaction.response.send_message(
-                f"✅ **Ownership Transferred!**\n"
-                f"{interaction.user.mention} ➝ {player.mention}\n"
-                f"{player.mention} is now the Manager of **{team_role.name}**."
+        except discord.Forbidden:
+            try:
+                await player.remove_roles(mgr_role)
+            except Exception:
+                pass
+            return await interaction.followup.send(
+                f"❌ **Role Hierarchy Error:** Could not remove **{mgr_role.name}** from you. Transfer rolled back.",
+                ephemeral=True,
             )
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Role Error: {e}", ephemeral=True)
+
+        await interaction.followup.send(
+            f"✅ **Ownership Transferred!**\n"
+            f"{interaction.user.mention} ➝ {player.mention}\n"
+            f"{player.mention} is now the Manager of **{team_role.name}**."
+        )
